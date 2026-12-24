@@ -1,0 +1,316 @@
+#!/bin/sh
+# Safe manual Mihomo core installer for small-flash OpenWrt routers.
+# Supports raw ELF or .gz upload at /tmp/mihomo-upload.bin, validates arch/size/version in /tmp
+# BEFORE stopping Nikki, and automatically rolls back on any write/verification failure.
+
+. /usr/share/libubox/jshn.sh
+
+UPLOAD_PATH="/tmp/mihomo-upload.bin"
+STAGE_PATH="/tmp/mihomo-stage.bin"
+BACKUP_PATH="/tmp/mihomo-old.bak"
+APP_LOG="/var/log/nikki/app.log"
+SAFETY_KB=1024
+
+get_target_bin() {
+	local t
+	t=$(readlink -f /usr/bin/mihomo 2>/dev/null || true)
+	[ -n "$t" ] || t="/usr/libexec/mihomo"
+	echo "$t"
+}
+
+bytes_to_mb() {
+	awk -v b="${1:-0}" 'BEGIN{printf "%.2f", b/1048576}'
+}
+
+kb_to_mb() {
+	awk -v k="${1:-0}" 'BEGIN{printf "%.2f", k/1024}'
+}
+
+get_overlay_avail_kb() {
+	df -k /overlay 2>/dev/null | awk 'NR==2{print $4}'
+}
+
+get_file_bytes() {
+	[ -f "$1" ] || { echo 0; return; }
+	wc -c < "$1" 2>/dev/null | tr -d ' \r\n'
+}
+
+read_hex_bytes() {
+	# $1=file $2=skip $3=count -> lowercase hex without spaces
+	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -v -e '1/1 "%02x"'
+}
+
+json_err() {
+	local msg="$1" rb="${2:-0}"
+	json_init
+	json_add_boolean "ok" 0
+	json_add_boolean "rolled_back" "$rb"
+	json_add_string "error" "$msg"
+	json_dump
+	json_cleanup
+}
+
+log_app() {
+	[ -d /var/log/nikki ] || mkdir -p /var/log/nikki
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')] [Core] $1" >> "$APP_LOG"
+}
+
+do_cancel() {
+	rm -f "$UPLOAD_PATH" "$STAGE_PATH"
+	json_init
+	json_add_boolean "ok" 1
+	json_dump
+	json_cleanup
+}
+
+do_info() {
+	local target cur_bytes cur_ver avail_kb usable_kb
+	target=$(get_target_bin)
+	cur_bytes=$(get_file_bytes "$target")
+	cur_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
+	avail_kb=$(get_overlay_avail_kb)
+	[ -z "$avail_kb" ] && avail_kb=0
+	usable_kb=$((avail_kb + cur_bytes / 1024 - SAFETY_KB))
+	[ "$usable_kb" -lt 0 ] && usable_kb=0
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "target" "$target"
+	json_add_string "current_version" "${cur_ver:-unknown}"
+	json_add_string "current_size_mb" "$(bytes_to_mb "$cur_bytes")"
+	json_add_string "overlay_avail_mb" "$(kb_to_mb "$avail_kb")"
+	json_add_string "max_core_mb" "$(kb_to_mb "$usable_kb")"
+	json_add_string "arch" "$(uname -m)"
+	json_dump
+	json_cleanup
+}
+
+do_inspect() {
+	local src="${1:-$UPLOAD_PATH}"
+	if [ ! -f "$src" ] || [ ! -s "$src" ]; then
+		json_err "未找到上传的文件，请重新上传"
+		return 0
+	fi
+
+	rm -f "$STAGE_PATH"
+	local magic fmt="elf"
+	magic=$(read_hex_bytes "$src" 0 4)
+
+	case "$magic" in
+		1f8b*)
+			fmt="gz"
+			if ! gzip -t "$src" 2>/dev/null; then
+				rm -f "$src"
+				json_err "上传的 .gz 压缩包已损坏或格式无效"
+				return 0
+			fi
+			if ! gzip -dc "$src" > "$STAGE_PATH" 2>/dev/null; then
+				rm -f "$src" "$STAGE_PATH"
+				json_err "解压 .gz 失败（可能是 /tmp 内存空间不足）"
+				return 0
+			fi
+			rm -f "$src"
+			;;
+		7f454c46)
+			fmt="elf"
+			mv -f "$src" "$STAGE_PATH"
+			;;
+		*)
+			rm -f "$src"
+			json_err "文件格式不支持：请上传 Linux ARM64 可执行文件或 .gz 压缩包"
+			return 0
+			;;
+	esac
+
+	# Verify ELF header & architecture (64-bit little-endian AArch64: class=02, data=01, e_machine=b700)
+	local elf_head elf_class elf_mach host_arch
+	elf_head=$(read_hex_bytes "$STAGE_PATH" 0 4)
+	if [ "$elf_head" != "7f454c46" ]; then
+		rm -f "$STAGE_PATH"
+		json_err "解压后的文件不是有效的 Linux ELF 可执行程序"
+		return 0
+	fi
+	elf_class=$(read_hex_bytes "$STAGE_PATH" 4 1)
+	elf_mach=$(read_hex_bytes "$STAGE_PATH" 18 2)
+	host_arch=$(uname -m)
+	if [ "$host_arch" = "aarch64" ]; then
+		if [ "$elf_class" != "02" ] || [ "$elf_mach" != "b700" ]; then
+			rm -f "$STAGE_PATH"
+			json_err "架构不匹配：路由器是 ARM64 (aarch64)，但上传的文件不是 Linux ARM64 程序"
+			return 0
+		fi
+	fi
+
+	chmod 755 "$STAGE_PATH"
+
+	# Verify executable runs and is Mihomo BEFORE touching flash
+	local ver_out new_ver
+	ver_out=$("$STAGE_PATH" -v 2>&1 || true)
+	new_ver=$(echo "$ver_out" | grep -m1 'Mihomo' | awk '{print $3}')
+	if [ -z "$new_ver" ]; then
+		rm -f "$STAGE_PATH"
+		json_err "校验失败：运行 -v 未识别为有效的 Mihomo 核心（输出：$(echo "$ver_out" | head -n 1 | cut -c1-80)）"
+		return 0
+	fi
+
+	local is_upx=0
+	grep -aoq 'UPX!' "$STAGE_PATH" 2>/dev/null && is_upx=1
+
+	local target cur_bytes new_bytes new_kb cur_kb avail_kb usable_kb fits=1 after_kb
+	target=$(get_target_bin)
+	cur_bytes=$(get_file_bytes "$target")
+	new_bytes=$(get_file_bytes "$STAGE_PATH")
+	cur_kb=$((cur_bytes / 1024))
+	new_kb=$(((new_bytes + 1023) / 1024))
+	avail_kb=$(get_overlay_avail_kb)
+	[ -z "$avail_kb" ] && avail_kb=0
+	usable_kb=$((avail_kb + cur_kb - SAFETY_KB))
+	[ "$usable_kb" -lt 0 ] && usable_kb=0
+
+	# Estimate flash footprint: UPX binary is incompressible (~100% size on UBIFS),
+	# uncompressed ELF compresses ~50% on UBIFS, still enforce hard safety cap.
+	local est_flash_kb="$new_kb"
+	if [ "$is_upx" = "0" ]; then
+		est_flash_kb=$((new_kb * 55 / 100))
+	fi
+
+	if [ "$est_flash_kb" -gt "$usable_kb" ]; then
+		fits=0
+	fi
+	after_kb=$((avail_kb + cur_kb - est_flash_kb))
+	[ "$after_kb" -lt 0 ] && after_kb=0
+
+	local cur_ver sha256
+	cur_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
+	sha256=$(sha256sum "$STAGE_PATH" 2>/dev/null | awk '{print $1}')
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "fits" "$fits"
+	json_add_boolean "is_upx" "$is_upx"
+	json_add_string "format" "$fmt"
+	json_add_string "current_version" "${cur_ver:-unknown}"
+	json_add_string "new_version" "$new_ver"
+	json_add_string "version_line" "$(echo "$ver_out" | head -n 1)"
+	json_add_string "sha256" "$sha256"
+	json_add_string "current_size_mb" "$(bytes_to_mb "$cur_bytes")"
+	json_add_string "new_size_mb" "$(bytes_to_mb "$new_bytes")"
+	json_add_string "est_flash_mb" "$(kb_to_mb "$est_flash_kb")"
+	json_add_string "overlay_avail_mb" "$(kb_to_mb "$avail_kb")"
+	json_add_string "max_core_mb" "$(kb_to_mb "$usable_kb")"
+	json_add_string "est_after_mb" "$(kb_to_mb "$after_kb")"
+	if [ "$fits" = "0" ]; then
+		rm -f "$STAGE_PATH"
+		json_add_string "warning" "文件体积过大（预计占用约 $(kb_to_mb "$est_flash_kb") MB，超过当前可替换上限 $(kb_to_mb "$usable_kb") MB），请先在电脑上执行 upx --best --lzma 压缩后再上传！"
+	fi
+	json_dump
+	json_cleanup
+}
+
+do_apply() {
+	if [ ! -f "$STAGE_PATH" ] || [ ! -x "$STAGE_PATH" ]; then
+		json_err "待安装的核心暂存文件不存在，请重新上传"
+		return 0
+	fi
+
+	local target cur_bytes new_bytes cur_kb new_kb avail_kb usable_kb is_upx=0 est_flash_kb
+	target=$(get_target_bin)
+	cur_bytes=$(get_file_bytes "$target")
+	new_bytes=$(get_file_bytes "$STAGE_PATH")
+	cur_kb=$((cur_bytes / 1024))
+	new_kb=$(((new_bytes + 1023) / 1024))
+	avail_kb=$(get_overlay_avail_kb)
+	[ -z "$avail_kb" ] && avail_kb=0
+	usable_kb=$((avail_kb + cur_kb - SAFETY_KB))
+	grep -aoq 'UPX!' "$STAGE_PATH" 2>/dev/null && is_upx=1
+	est_flash_kb="$new_kb"
+	[ "$is_upx" = "0" ] && est_flash_kb=$((new_kb * 55 / 100))
+
+	if [ "$est_flash_kb" -gt "$usable_kb" ]; then
+		rm -f "$STAGE_PATH"
+		json_err "闪存空间不足（预计需要 $(kb_to_mb "$est_flash_kb") MB，可用上限 $(kb_to_mb "$usable_kb") MB），已中止以防撑爆闪存"
+		return 0
+	fi
+
+	local was_running=0
+	pidof mihomo >/dev/null 2>&1 && was_running=1
+
+	log_app "Begin manual core replacement ($(bytes_to_mb "$new_bytes") MB)."
+
+	if [ "$was_running" = "1" ]; then
+		/etc/init.d/nikki stop >/dev/null 2>&1 || true
+		local i=0
+		while pidof mihomo >/dev/null 2>&1 && [ "$i" -lt 10 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		pidof mihomo >/dev/null 2>&1 && killall -9 mihomo >/dev/null 2>&1 || true
+	fi
+
+	rm -f "$BACKUP_PATH"
+	if [ -f "$target" ]; then
+		if ! mv -f "$target" "$BACKUP_PATH" 2>/dev/null; then
+			[ "$was_running" = "1" ] && /etc/init.d/nikki start >/dev/null 2>&1 || true
+			json_err "备份旧核心到 /tmp 失败，未修改原核心"
+			return 0
+		fi
+		sync
+	fi
+
+	rollback() {
+		local reason="$1"
+		rm -f "$target"
+		if [ -f "$BACKUP_PATH" ]; then
+			mv -f "$BACKUP_PATH" "$target" 2>/dev/null || cp -f "$BACKUP_PATH" "$target" 2>/dev/null
+			chmod 755 "$target" 2>/dev/null || true
+			rm -f "$BACKUP_PATH"
+		fi
+		rm -f "$STAGE_PATH" "$UPLOAD_PATH"
+		sync
+		[ "$was_running" = "1" ] && /etc/init.d/nikki start >/dev/null 2>&1 || true
+		log_app "Core replacement failed ($reason), rolled back to previous binary."
+		json_err "$reason（已自动回滚到旧核心）" 1
+	}
+
+	if ! cp -f "$STAGE_PATH" "$target" 2>/dev/null; then
+		rollback "写入新核心到闪存失败（可能是闪存空间不足）"
+		return 0
+	fi
+	chmod 755 "$target"
+	sync
+
+	local installed_ver
+	installed_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
+	if [ -z "$installed_ver" ]; then
+		rollback "新核心写入后自检失败"
+		return 0
+	fi
+
+	rm -f "$STAGE_PATH" "$UPLOAD_PATH" "$BACKUP_PATH"
+	sync
+
+	if [ "$was_running" = "1" ]; then
+		/etc/init.d/nikki start >/dev/null 2>&1 || true
+	fi
+
+	local final_avail_kb final_bytes
+	final_avail_kb=$(get_overlay_avail_kb)
+	final_bytes=$(get_file_bytes "$target")
+	log_app "Core replaced successfully -> ${installed_ver} ($(bytes_to_mb "$final_bytes") MB), /overlay free: $(kb_to_mb "$final_avail_kb") MB."
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "version" "$installed_ver"
+	json_add_string "size_mb" "$(bytes_to_mb "$final_bytes")"
+	json_add_string "overlay_avail_mb" "$(kb_to_mb "$final_avail_kb")"
+	json_dump
+	json_cleanup
+}
+
+case "$1" in
+	info) do_info ;;
+	inspect) do_inspect "$2" ;;
+	apply) do_apply ;;
+	cancel) do_cancel ;;
+	*) json_err "Unknown action: $1" ;;
+esac

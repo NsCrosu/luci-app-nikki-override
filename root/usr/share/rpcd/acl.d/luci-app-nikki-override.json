@@ -1,0 +1,16 @@
+{
+	"luci-app-nikki-override": {
+		"description": "Grant access to luci-app-nikki-override procedures",
+		"read": {
+			"ubus": {
+				"rc": [ "*" ],
+				"luci.nikki-override": [ "*" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/tmp/mihomo-upload.bin": [ "write" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,76 @@
+#!/usr/bin/ucode
+
+'use strict';
+
+import { popen } from 'fs';
+
+function run_json(cmd) {
+	const p = popen(cmd);
+	if (!p) return { ok: false, error: '无法启动安装脚本' };
+	const raw = p.read('all');
+	p.close();
+	try {
+		return json(raw);
+	} catch (e) {
+		return { ok: false, error: trim(raw) || '返回格式无效' };
+	}
+}
+
+const methods = {
+	version: {
+		call: function() {
+			let process;
+			let app = '';
+			if (system('command -v opkg') == 0) {
+				process = popen('opkg list-installed luci-app-nikki | cut -d " " -f 3');
+				if (process) {
+					app = trim(process.read('all'));
+					process.close();
+				}
+			} else if (system('command -v apk') == 0) {
+				process = popen('apk list -I luci-app-nikki | cut -d " " -f 1 | cut -d "-" -f 4');
+				if (process) {
+					app = trim(process.read('all'));
+					process.close();
+				}
+			}
+			let core = '';
+			process = popen('/usr/bin/mihomo -v 2>&1 | grep -m1 Mihomo | awk \'{print $3}\'');
+			if (process) {
+				core = trim(process.read('all'));
+				process.close();
+			}
+			if (!core && system('command -v opkg') == 0) {
+				process = popen("opkg list-installed 'mihomo*' | head -n 1 | cut -d ' ' -f 3");
+				if (process) {
+					let v = trim(process.read('all'));
+					process.close();
+					if (v) core = (substr(v, 0, 1) == 'v') ? v : ('v' + v);
+				}
+			}
+			return { app: app, core: core };
+		}
+	},
+	core_info: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install info');
+		}
+	},
+	inspect_core: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install inspect');
+		}
+	},
+	apply_core: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install apply');
+		}
+	},
+	cancel_core: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install cancel');
+		}
+	}
+};
+
+return { 'luci.nikki-override': methods };

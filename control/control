@@ -1,0 +1,9 @@
+Package: luci-app-nikki-override
+Version: __VERSION__
+Depends: luci-app-nikki
+Section: luci
+Architecture: all
+Installed-Size: __INSTALLED_SIZE__
+Maintainer: NsCrosu
+Description: Conflict-free LuCI UI & core-uploader override package for luci-app-nikki.
+ Survives luci-app-nikki upgrades cleanly without overwriting upstream files.

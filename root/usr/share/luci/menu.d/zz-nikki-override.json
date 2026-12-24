@@ -1,0 +1,26 @@
+{
+	"admin/services/nikki/config": {
+		"title": "App Config",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "nikki-override/app"
+		},
+		"depends": {
+			"acl": [ "luci-app-nikki" ],
+			"uci": { "nikki": true }
+		}
+	},
+	"admin/services/nikki/log": {
+		"title": "Log",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "nikki-override/log"
+		},
+		"depends": {
+			"acl": [ "luci-app-nikki" ],
+			"uci": { "nikki": true }
+		}
+	}
+}

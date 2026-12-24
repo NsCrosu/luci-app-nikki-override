@@ -1,0 +1,6 @@
+/usr/libexec/nikki-core-install
+/usr/share/luci/menu.d/zz-nikki-override.json
+/usr/share/rpcd/acl.d/luci-app-nikki-override.json
+/usr/share/rpcd/ucode/luci.nikki-override
+/www/luci-static/resources/tools/nikki-override.js
+/www/luci-static/resources/view/nikki-override/
