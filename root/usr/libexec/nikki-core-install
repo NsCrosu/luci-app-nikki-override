@@ -1,16 +1,34 @@
 #!/bin/sh
-# Safe manual Mihomo core installer for small-flash OpenWrt routers.
-# Supports raw ELF or .gz upload at /tmp/mihomo-upload.bin, validates arch/size/version in /tmp
-# BEFORE stopping Nikki, and automatically rolls back on any write/verification failure.
+# Safe, low-RAM Mihomo core updater/installer for small-flash OpenWrt routers.
+# Supports:
+#   - Online UPX-compressed core from Ausar-R/mihomo-upx (streaming download to /tmp -> inspect -> apply)
+#   - Manual upload (/tmp/mihomo-upload.bin, raw ELF or .gz -> inspect -> apply)
+# Zero-OOM design:
+#   - NEVER spawns UPX `mihomo -v` while the mihomo daemon is running (avoids ~58MB shmem OOM spike).
+#   - Streams online .gz directly through `gzip -dc` so only one ~13MB binary lives in /tmp.
+#   - Only runs `$target -v` once inside `apply` AFTER stopping mihomo & removing the staged file,
+#     with automatic rollback to the old binary on any write or verification failure.
 
 . /usr/share/libubox/jshn.sh
 
+UPX_REPO="Ausar-R/mihomo-upx"
 UPLOAD_PATH="/tmp/mihomo-upload.bin"
 STAGE_PATH="/tmp/mihomo-stage.bin"
 BACKUP_PATH="/tmp/mihomo-old.bak"
+FETCH_STATE="/tmp/mihomo-fetch.state"
+FETCH_RESULT="/tmp/mihomo-fetch.json"
+FETCH_PID="/tmp/mihomo-fetch.pid"
 APP_LOG="/var/log/nikki/app.log"
 VER_CACHE="/var/run/nikki-core-ver"
 SAFETY_KB=1024
+MIN_ELF_BYTES=3145728
+
+get_target_bin() {
+	local t
+	t=$(readlink -f /usr/bin/mihomo 2>/dev/null || true)
+	[ -n "$t" ] || t="/usr/libexec/mihomo"
+	echo "$t"
+}
 
 get_current_version() {
 	local target="$1" ver=""
@@ -18,11 +36,17 @@ get_current_version() {
 		ver=$(tr -d '\r\n' < "$VER_CACHE" 2>/dev/null)
 		[ -n "$ver" ] && { echo "$ver"; return; }
 	fi
-	local api_listen api_secret port
-	api_listen=$(uci -q get nikki.mixin.api_listen)
-	api_secret=$(uci -q get nikki.mixin.api_secret)
+
+	local api_listen="" api_secret="" port=""
+	if [ -r /etc/nikki/run/config.yaml ]; then
+		api_listen=$(sed -n 's/^external-controller:[[:space:]]*//p' /etc/nikki/run/config.yaml | head -n 1 | tr -d "\"'\r\n ")
+		api_secret=$(sed -n 's/^secret:[[:space:]]*//p' /etc/nikki/run/config.yaml | head -n 1 | tr -d "\"'\r\n ")
+	fi
+	[ -n "$api_listen" ] || api_listen=$(uci -q get nikki.mixin.api_listen)
+	[ -n "$api_secret" ] || api_secret=$(uci -q get nikki.mixin.api_secret)
 	port="${api_listen##*:}"
 	[ -n "$port" ] || port="9090"
+
 	if pidof mihomo >/dev/null 2>&1; then
 		if [ -n "$api_secret" ]; then
 			ver=$(curl -s --max-time 2 -H "Authorization: Bearer $api_secret" "http://127.0.0.1:${port}/version" 2>/dev/null | jsonfilter -e '$.version' 2>/dev/null)
@@ -30,19 +54,40 @@ get_current_version() {
 			ver=$(curl -s --max-time 2 "http://127.0.0.1:${port}/version" 2>/dev/null | jsonfilter -e '$.version' 2>/dev/null)
 		fi
 	fi
+
 	if [ -z "$ver" ] && command -v opkg >/dev/null 2>&1; then
 		ver=$(opkg list-installed 'mihomo*' 2>/dev/null | head -n 1 | cut -d ' ' -f 3)
 		[ -n "$ver" ] && case "$ver" in v*) ;; *) ver="v$ver" ;; esac
 	fi
+
 	[ -n "$ver" ] && printf '%s\n' "$ver" > "$VER_CACHE" 2>/dev/null || true
 	echo "${ver:-unknown}"
 }
 
-get_target_bin() {
-	local t
-	t=$(readlink -f /usr/bin/mihomo 2>/dev/null || true)
-	[ -n "$t" ] || t="/usr/libexec/mihomo"
-	echo "$t"
+get_proxy_port() {
+	local p
+	p=$(uci -q get nikki.mixin.mixed_port)
+	[ -n "$p" ] || p="7890"
+	echo "$p"
+}
+
+curl_api() {
+	local p
+	if pidof mihomo >/dev/null 2>&1; then
+		p=$(get_proxy_port)
+		curl -4 -fsSL -x "http://127.0.0.1:${p}" "$@" 2>/dev/null && return 0
+	fi
+	curl -4 -fsSL "$@" 2>/dev/null
+}
+
+get_arch_keyword() {
+	case "$(uname -m)" in
+		aarch64|arm64) echo "mihomo-linux-arm64-" ;;
+		armv7*) echo "mihomo-linux-armv7-" ;;
+		armv6*) echo "mihomo-linux-armv6-" ;;
+		armv5*) echo "mihomo-linux-armv5-" ;;
+		*) echo "mihomo-linux-arm64-" ;;
+	esac
 }
 
 bytes_to_mb() {
@@ -63,7 +108,6 @@ get_file_bytes() {
 }
 
 read_hex_bytes() {
-	# $1=file $2=skip $3=count -> lowercase hex without spaces
 	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -v -e '1/1 "%02x"'
 }
 
@@ -82,8 +126,60 @@ log_app() {
 	echo "[$(date '+%Y-%m-%d %H:%M:%S')] [Core] $1" >> "$APP_LOG"
 }
 
+write_fetch_state() {
+	json_init
+	json_add_string "state" "$1"
+	json_add_string "message" "$2"
+	json_dump > "$FETCH_STATE"
+	json_cleanup
+}
+
+query_latest_release() {
+	# Outputs: TAG|ASSET_NAME|ASSET_SIZE|DOWNLOAD_URL|PUBLISHED_AT
+	local api_json tag kw url name size pub
+	api_json=$(curl_api --connect-timeout 8 --max-time 15 \
+		-H "Accept: application/vnd.github+json" \
+		-H "User-Agent: OpenWrt-Nikki" \
+		"https://api.github.com/repos/${UPX_REPO}/releases?per_page=1") || return 1
+	tag=$(echo "$api_json" | jsonfilter -e '@[0].tag_name' 2>/dev/null)
+	[ -n "$tag" ] || return 1
+	pub=$(echo "$api_json" | jsonfilter -e '@[0].published_at' 2>/dev/null)
+	kw=$(get_arch_keyword)
+	name="${kw}${tag}.gz"
+	url=$(echo "$api_json" | jsonfilter -e "@[0].assets[@.name=\"${name}\"].browser_download_url" 2>/dev/null | head -n 1)
+	size=$(echo "$api_json" | jsonfilter -e "@[0].assets[@.name=\"${name}\"].size" 2>/dev/null | head -n 1)
+	if [ -z "$url" ]; then
+		url="https://github.com/${UPX_REPO}/releases/download/${tag}/${name}"
+		size="0"
+	fi
+	echo "${tag}|${name}|${size:-0}|${url}|${pub}"
+}
+
+stream_download_gz() {
+	# Streams .gz URL directly through gzip -dc into $STAGE_PATH (only ~13MB peak /tmp usage).
+	local url="$1" use_proxy="$2" rcfile="/tmp/mihomo-dl.rc" dl_rc gz_rc p
+	rm -f "$STAGE_PATH" "$rcfile"
+	if [ "$use_proxy" = "1" ]; then
+		p=$(get_proxy_port)
+		( curl -4 -fsSL -x "http://127.0.0.1:${p}" --connect-timeout 10 --max-time 180 "$url" 2>/dev/null; echo $? > "$rcfile" ) | gzip -dc > "$STAGE_PATH" 2>/dev/null
+		gz_rc=$?
+	else
+		( curl -4 -fsSL --connect-timeout 10 --max-time 180 "$url" 2>/dev/null; echo $? > "$rcfile" ) | gzip -dc > "$STAGE_PATH" 2>/dev/null
+		gz_rc=$?
+	fi
+	dl_rc=$(cat "$rcfile" 2>/dev/null || echo 1)
+	rm -f "$rcfile"
+	[ "$dl_rc" = "0" ] && [ "$gz_rc" = "0" ] && [ -s "$STAGE_PATH" ]
+}
+
 do_cancel() {
-	rm -f "$UPLOAD_PATH" "$STAGE_PATH"
+	if [ -f "$FETCH_PID" ]; then
+		local pid
+		pid=$(cat "$FETCH_PID" 2>/dev/null || true)
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+		rm -f "$FETCH_PID"
+	fi
+	rm -f "$UPLOAD_PATH" "$STAGE_PATH" "$FETCH_STATE" "$FETCH_RESULT" /tmp/mihomo-dl.rc
 	json_init
 	json_add_boolean "ok" 1
 	json_dump
@@ -102,6 +198,7 @@ do_info() {
 
 	json_init
 	json_add_boolean "ok" 1
+	json_add_string "repo" "$UPX_REPO"
 	json_add_string "target" "$target"
 	json_add_string "current_version" "${cur_ver:-unknown}"
 	json_add_string "current_size_mb" "$(bytes_to_mb "$cur_bytes")"
@@ -112,45 +209,194 @@ do_info() {
 	json_cleanup
 }
 
-do_inspect() {
-	local src="${1:-$UPLOAD_PATH}"
-	if [ ! -f "$src" ] || [ ! -s "$src" ]; then
-		json_err "未找到上传的文件，请重新上传"
+do_check_online() {
+	local rel tag name size url pub target cur_ver cur_bytes avail_kb usable_kb has_upd=0
+	rel=$(query_latest_release) || {
+		json_err "连接 GitHub (${UPX_REPO}) 获取最新版本失败，请确认代理或网络畅通"
+		return 0
+	}
+	tag=$(echo "$rel" | cut -d'|' -f1)
+	name=$(echo "$rel" | cut -d'|' -f2)
+	size=$(echo "$rel" | cut -d'|' -f3)
+	url=$(echo "$rel" | cut -d'|' -f4)
+	pub=$(echo "$rel" | cut -d'|' -f5)
+
+	target=$(get_target_bin)
+	cur_bytes=$(get_file_bytes "$target")
+	cur_ver=$(get_current_version "$target")
+	avail_kb=$(get_overlay_avail_kb)
+	[ -z "$avail_kb" ] && avail_kb=0
+	usable_kb=$((avail_kb + cur_bytes / 1024 - SAFETY_KB))
+	[ "$usable_kb" -lt 0 ] && usable_kb=0
+	[ -n "$tag" ] && [ "$tag" != "$cur_ver" ] && has_upd=1
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_boolean "has_update" "$has_upd"
+	json_add_string "repo" "$UPX_REPO"
+	json_add_string "current_version" "${cur_ver:-unknown}"
+	json_add_string "current_size_mb" "$(bytes_to_mb "$cur_bytes")"
+	json_add_string "latest_version" "$tag"
+	json_add_string "asset_name" "$name"
+	json_add_string "asset_size_mb" "$(bytes_to_mb "$size")"
+	json_add_string "download_url" "$url"
+	json_add_string "published_at" "$pub"
+	json_add_string "overlay_avail_mb" "$(kb_to_mb "$avail_kb")"
+	json_add_string "max_core_mb" "$(kb_to_mb "$usable_kb")"
+	json_dump
+	json_cleanup
+}
+
+do_fetch_worker() {
+	local url="$1" tag="$2" ok_dl=0
+	rm -f "$UPLOAD_PATH" "$STAGE_PATH" "$FETCH_RESULT"
+	write_fetch_state "downloading" "正在从 ${UPX_REPO} 流式下载并解压 ${tag}…"
+
+	if pidof mihomo >/dev/null 2>&1; then
+		if stream_download_gz "$url" 1; then
+			ok_dl=1
+		fi
+	fi
+	if [ "$ok_dl" = "0" ]; then
+		if stream_download_gz "$url" 0; then
+			ok_dl=1
+		fi
+	fi
+
+	if [ "$ok_dl" != "1" ]; then
+		rm -f "$STAGE_PATH" "$FETCH_PID"
+		write_fetch_state "error" "下载或解压 ${tag} 失败，请检查网络连接后重试"
+		return 1
+	fi
+
+	write_fetch_state "inspecting" "下载完成，正在校验 ARM64 架构、SHA256 与闪存空间…"
+	do_inspect "$STAGE_PATH" "$tag" > "$FETCH_RESULT"
+	local ok_flag err_msg
+	ok_flag=$(jsonfilter -i "$FETCH_RESULT" -e '@.ok' 2>/dev/null || echo "false")
+	if [ "$ok_flag" = "true" ]; then
+		write_fetch_state "ready" "校验通过，等待确认替换"
+	else
+		err_msg=$(jsonfilter -i "$FETCH_RESULT" -e '@.error' 2>/dev/null || echo "校验失败")
+		write_fetch_state "error" "$err_msg"
+	fi
+	rm -f "$FETCH_PID"
+}
+
+do_fetch_online() {
+	local url="$1" tag="$2"
+	if [ -f "$FETCH_PID" ]; then
+		local oldpid
+		oldpid=$(cat "$FETCH_PID" 2>/dev/null || true)
+		if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+			json_init
+			json_add_boolean "ok" 1
+			json_add_boolean "already_running" 1
+			json_dump
+			json_cleanup
+			return 0
+		fi
+		rm -f "$FETCH_PID"
+	fi
+
+	if [ -z "$url" ] || [ -z "$tag" ]; then
+		local rel
+		rel=$(query_latest_release) || {
+			json_err "获取 ${UPX_REPO} 最新版本地址失败"
+			return 0
+		}
+		tag=$(echo "$rel" | cut -d'|' -f1)
+		url=$(echo "$rel" | cut -d'|' -f4)
+	fi
+
+	rm -f "$FETCH_RESULT"
+	write_fetch_state "downloading" "正在准备从 ${UPX_REPO} 下载 ${tag}…"
+	setsid /usr/libexec/nikki-core-install _fetch_worker "$url" "$tag" </dev/null >/dev/null 2>&1 &
+	echo $! > "$FETCH_PID"
+
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "tag" "$tag"
+	json_dump
+	json_cleanup
+}
+
+do_fetch_status() {
+	if [ ! -f "$FETCH_STATE" ]; then
+		json_init
+		json_add_boolean "ok" 1
+		json_add_string "state" "idle"
+		json_add_string "message" ""
+		json_dump
+		json_cleanup
+		return 0
+	fi
+	local st msg dl_bytes="0"
+	st=$(jsonfilter -i "$FETCH_STATE" -e '@.state' 2>/dev/null || echo "idle")
+	msg=$(jsonfilter -i "$FETCH_STATE" -e '@.message' 2>/dev/null || echo "")
+	if [ -f "$STAGE_PATH" ]; then
+		dl_bytes=$(get_file_bytes "$STAGE_PATH")
+	elif [ -f "$UPLOAD_PATH" ]; then
+		dl_bytes=$(get_file_bytes "$UPLOAD_PATH")
+	fi
+
+	if [ "$st" = "ready" ] && [ -f "$FETCH_RESULT" ]; then
+		printf '{"ok":true,"state":"ready","message":"校验通过","result":'
+		cat "$FETCH_RESULT"
+		printf '}\n'
 		return 0
 	fi
 
-	rm -f "$STAGE_PATH"
-	local magic fmt="elf"
-	magic=$(read_hex_bytes "$src" 0 4)
+	json_init
+	json_add_boolean "ok" 1
+	json_add_string "state" "$st"
+	json_add_string "message" "$msg"
+	json_add_string "downloaded_mb" "$(bytes_to_mb "$dl_bytes")"
+	json_dump
+	json_cleanup
+}
 
-	case "$magic" in
-		1f8b*)
-			fmt="gz"
-			if ! gzip -t "$src" 2>/dev/null; then
+do_inspect() {
+	local src="${1:-$UPLOAD_PATH}" expected_tag="$2" fmt="elf"
+	if [ ! -f "$src" ] || [ ! -s "$src" ]; then
+		json_err "未找到核心文件，请重新上传或下载"
+		return 0
+	fi
+
+	if [ "$src" != "$STAGE_PATH" ]; then
+		rm -f "$STAGE_PATH"
+		local magic
+		magic=$(read_hex_bytes "$src" 0 4)
+		case "$magic" in
+			1f8b*)
+				fmt="gz"
+				if ! gzip -t "$src" 2>/dev/null; then
+					rm -f "$src"
+					json_err ".gz 压缩包已损坏或格式无效"
+					return 0
+				fi
+				if ! gzip -dc "$src" > "$STAGE_PATH" 2>/dev/null; then
+					rm -f "$src" "$STAGE_PATH"
+					json_err "解压 .gz 失败（可能是 /tmp 内存空间不足）"
+					return 0
+				fi
 				rm -f "$src"
-				json_err "上传的 .gz 压缩包已损坏或格式无效"
+				;;
+			7f454c46)
+				fmt="elf"
+				mv -f "$src" "$STAGE_PATH"
+				;;
+			*)
+				rm -f "$src"
+				json_err "文件格式不支持：请提供 Linux ARM64 可执行文件或 .gz 压缩包"
 				return 0
-			fi
-			if ! gzip -dc "$src" > "$STAGE_PATH" 2>/dev/null; then
-				rm -f "$src" "$STAGE_PATH"
-				json_err "解压 .gz 失败（可能是 /tmp 内存空间不足）"
-				return 0
-			fi
-			rm -f "$src"
-			;;
-		7f454c46)
-			fmt="elf"
-			mv -f "$src" "$STAGE_PATH"
-			;;
-		*)
-			rm -f "$src"
-			json_err "文件格式不支持：请上传 Linux ARM64 可执行文件或 .gz 压缩包"
-			return 0
-			;;
-	esac
+				;;
+		esac
+	else
+		fmt="gz"
+	fi
 
-	# Verify ELF header & architecture (64-bit little-endian AArch64: class=02, data=01, e_machine=b700)
-	local elf_head elf_class elf_mach host_arch
+	# Validate ELF magic, 64-bit LE, AArch64 architecture without executing (zero RAM spike)
+	local elf_head elf_class elf_data elf_mach host_arch
 	elf_head=$(read_hex_bytes "$STAGE_PATH" 0 4)
 	if [ "$elf_head" != "7f454c46" ]; then
 		rm -f "$STAGE_PATH"
@@ -158,35 +404,42 @@ do_inspect() {
 		return 0
 	fi
 	elf_class=$(read_hex_bytes "$STAGE_PATH" 4 1)
+	elf_data=$(read_hex_bytes "$STAGE_PATH" 5 1)
 	elf_mach=$(read_hex_bytes "$STAGE_PATH" 18 2)
 	host_arch=$(uname -m)
 	if [ "$host_arch" = "aarch64" ]; then
-		if [ "$elf_class" != "02" ] || [ "$elf_mach" != "b700" ]; then
+		if [ "$elf_class" != "02" ] || [ "$elf_data" != "01" ] || [ "$elf_mach" != "b700" ]; then
 			rm -f "$STAGE_PATH"
-			json_err "架构不匹配：路由器是 ARM64 (aarch64)，但上传的文件不是 Linux ARM64 程序"
+			json_err "架构不匹配：路由器是 ARM64 (aarch64)，但该文件不是 Linux ARM64 程序"
 			return 0
 		fi
 	fi
 
-	chmod 755 "$STAGE_PATH"
-
-	# Verify executable runs and is Mihomo BEFORE touching flash
-	local ver_out new_ver
-	ver_out=$("$STAGE_PATH" -v 2>&1 || true)
-	new_ver=$(echo "$ver_out" | grep -m1 'Mihomo' | awk '{print $3}')
-	if [ -z "$new_ver" ]; then
+	local new_bytes
+	new_bytes=$(get_file_bytes "$STAGE_PATH")
+	if [ "$new_bytes" -lt "$MIN_ELF_BYTES" ]; then
 		rm -f "$STAGE_PATH"
-		json_err "校验失败：运行 -v 未识别为有效的 Mihomo 核心（输出：$(echo "$ver_out" | head -n 1 | cut -c1-80)）"
+		json_err "核心文件体积异常偏小（仅 $(bytes_to_mb "$new_bytes") MB），可能下载不完整"
 		return 0
 	fi
+
+	chmod 755 "$STAGE_PATH"
 
 	local is_upx=0
 	grep -aoq 'UPX!' "$STAGE_PATH" 2>/dev/null && is_upx=1
 
-	local target cur_bytes new_bytes new_kb cur_kb avail_kb usable_kb fits=1 after_kb
+	local new_ver="$expected_tag"
+	if [ -z "$new_ver" ]; then
+		if [ "$is_upx" = "1" ]; then
+			new_ver="ARM64 UPX（替换时自检版本）"
+		else
+			new_ver="ARM64 ELF（替换时自检版本）"
+		fi
+	fi
+
+	local target cur_bytes new_kb cur_kb avail_kb usable_kb fits=1 after_kb
 	target=$(get_target_bin)
 	cur_bytes=$(get_file_bytes "$target")
-	new_bytes=$(get_file_bytes "$STAGE_PATH")
 	cur_kb=$((cur_bytes / 1024))
 	new_kb=$(((new_bytes + 1023) / 1024))
 	avail_kb=$(get_overlay_avail_kb)
@@ -194,8 +447,6 @@ do_inspect() {
 	usable_kb=$((avail_kb + cur_kb - SAFETY_KB))
 	[ "$usable_kb" -lt 0 ] && usable_kb=0
 
-	# Estimate flash footprint: UPX binary is incompressible (~100% size on UBIFS),
-	# uncompressed ELF compresses ~50% on UBIFS, still enforce hard safety cap.
 	local est_flash_kb="$new_kb"
 	if [ "$is_upx" = "0" ]; then
 		est_flash_kb=$((new_kb * 55 / 100))
@@ -218,7 +469,6 @@ do_inspect() {
 	json_add_string "format" "$fmt"
 	json_add_string "current_version" "${cur_ver:-unknown}"
 	json_add_string "new_version" "$new_ver"
-	json_add_string "version_line" "$(echo "$ver_out" | head -n 1)"
 	json_add_string "sha256" "$sha256"
 	json_add_string "current_size_mb" "$(bytes_to_mb "$cur_bytes")"
 	json_add_string "new_size_mb" "$(bytes_to_mb "$new_bytes")"
@@ -228,7 +478,7 @@ do_inspect() {
 	json_add_string "est_after_mb" "$(kb_to_mb "$after_kb")"
 	if [ "$fits" = "0" ]; then
 		rm -f "$STAGE_PATH"
-		json_add_string "warning" "文件体积过大（预计占用约 $(kb_to_mb "$est_flash_kb") MB，超过当前可替换上限 $(kb_to_mb "$usable_kb") MB），请先在电脑上执行 upx --best --lzma 压缩后再上传！"
+		json_add_string "warning" "文件体积过大（预计占用约 $(kb_to_mb "$est_flash_kb") MB，超过当前可替换上限 $(kb_to_mb "$usable_kb") MB），请先执行 upx --best --lzma 压缩后再上传！"
 	fi
 	json_dump
 	json_cleanup
@@ -236,7 +486,7 @@ do_inspect() {
 
 do_apply() {
 	if [ ! -f "$STAGE_PATH" ] || [ ! -x "$STAGE_PATH" ]; then
-		json_err "待安装的核心暂存文件不存在，请重新上传"
+		json_err "待安装的核心暂存文件不存在，请重新下载或上传"
 		return 0
 	fi
 
@@ -254,7 +504,7 @@ do_apply() {
 	[ "$is_upx" = "0" ] && est_flash_kb=$((new_kb * 55 / 100))
 
 	if [ "$est_flash_kb" -gt "$usable_kb" ]; then
-		rm -f "$STAGE_PATH"
+		rm -f "$STAGE_PATH" "$FETCH_STATE" "$FETCH_RESULT"
 		json_err "闪存空间不足（预计需要 $(kb_to_mb "$est_flash_kb") MB，可用上限 $(kb_to_mb "$usable_kb") MB），已中止以防撑爆闪存"
 		return 0
 	fi
@@ -262,7 +512,7 @@ do_apply() {
 	local was_running=0
 	pidof mihomo >/dev/null 2>&1 && was_running=1
 
-	log_app "Begin manual core replacement ($(bytes_to_mb "$new_bytes") MB)."
+	log_app "Begin core replacement ($(bytes_to_mb "$new_bytes") MB)."
 
 	if [ "$was_running" = "1" ]; then
 		/etc/init.d/nikki stop >/dev/null 2>&1 || true
@@ -292,7 +542,7 @@ do_apply() {
 			chmod 755 "$target" 2>/dev/null || true
 			rm -f "$BACKUP_PATH"
 		fi
-		rm -f "$STAGE_PATH" "$UPLOAD_PATH"
+		rm -f "$STAGE_PATH" "$UPLOAD_PATH" "$FETCH_STATE" "$FETCH_RESULT"
 		sync
 		[ "$was_running" = "1" ] && /etc/init.d/nikki start >/dev/null 2>&1 || true
 		log_app "Core replacement failed ($reason), rolled back to previous binary."
@@ -304,17 +554,20 @@ do_apply() {
 		return 0
 	fi
 	chmod 755 "$target"
+	# Free staged /tmp copy BEFORE spawning -v so peak RAM stays minimal
+	rm -f "$STAGE_PATH" "$UPLOAD_PATH" "$FETCH_STATE" "$FETCH_RESULT"
 	sync
+	echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 
 	local installed_ver
 	installed_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
 	if [ -z "$installed_ver" ]; then
-		rollback "新核心写入后自检失败"
+		rollback "新核心写入后自检失败（无法运行或非 Mihomo 核心）"
 		return 0
 	fi
-	printf '%s\n' "$installed_ver" > "$VER_CACHE" 2>/dev/null || true
 
-	rm -f "$STAGE_PATH" "$UPLOAD_PATH" "$BACKUP_PATH"
+	printf '%s\n' "$installed_ver" > "$VER_CACHE" 2>/dev/null || true
+	rm -f "$BACKUP_PATH"
 	sync
 
 	if [ "$was_running" = "1" ]; then
@@ -337,7 +590,11 @@ do_apply() {
 
 case "$1" in
 	info) do_info ;;
-	inspect) do_inspect "$2" ;;
+	check_online) do_check_online ;;
+	fetch_online) do_fetch_online "$2" "$3" ;;
+	_fetch_worker) do_fetch_worker "$2" "$3" ;;
+	fetch_status) do_fetch_status ;;
+	inspect) do_inspect "$2" "$3" ;;
 	apply) do_apply ;;
 	cancel) do_cancel ;;
 	*) json_err "Unknown action: $1" ;;

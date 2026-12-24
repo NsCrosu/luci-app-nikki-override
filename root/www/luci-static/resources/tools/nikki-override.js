@@ -21,6 +21,9 @@ const callNikkiDebug = rpc.declare({ object: 'luci.nikki', method: 'debug', expe
 // Conflict-free override backend methods
 const callNikkiVersion = rpc.declare({ object: 'luci.nikki-override', method: 'version', expect: { '': {} } });
 const callNikkiCoreInfo = rpc.declare({ object: 'luci.nikki-override', method: 'core_info', expect: { '': {} } });
+const callNikkiCheckOnline = rpc.declare({ object: 'luci.nikki-override', method: 'check_core_online', expect: { '': {} } });
+const callNikkiFetchOnline = rpc.declare({ object: 'luci.nikki-override', method: 'fetch_core_online', params: ['url', 'tag'], expect: { '': {} } });
+const callNikkiFetchStatus = rpc.declare({ object: 'luci.nikki-override', method: 'fetch_core_status', expect: { '': {} } });
 const callNikkiInspectCore = rpc.declare({ object: 'luci.nikki-override', method: 'inspect_core', expect: { '': {} } });
 const callNikkiApplyCore = rpc.declare({ object: 'luci.nikki-override', method: 'apply_core', expect: { '': {} } });
 const callNikkiCancelCore = rpc.declare({ object: 'luci.nikki-override', method: 'cancel_core', expect: { '': {} } });
@@ -144,6 +147,9 @@ return baseclass.extend({
 	clearCoreLog: function () { return this.writefile(this.coreLogPath, ''); },
 	debug: function () { return callNikkiDebug(); },
 	coreInfo: function () { return callNikkiCoreInfo(); },
+	checkCoreOnline: function () { return callNikkiCheckOnline(); },
+	fetchCoreOnline: function (url, tag) { return callNikkiFetchOnline(url || '', tag || ''); },
+	fetchCoreStatus: function () { return callNikkiFetchStatus(); },
 	inspectCore: function () { return callNikkiInspectCore(); },
 	applyCore: function () { return callNikkiApplyCore(); },
 	cancelCore: function () { return callNikkiCancelCore(); }

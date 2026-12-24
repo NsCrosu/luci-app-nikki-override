@@ -19,7 +19,12 @@ function ensureFallbackStyles() {
 		':where(.nk-status-meta){font-size:12.5px;opacity:.75;margin-left:auto;display:flex;flex-wrap:wrap;gap:12px}',
 		':where(.nk-live-log){font-family:monospace;font-size:12px;background:rgba(128,128,128,.08);border:1px solid rgba(128,128,128,.2);border-radius:8px;padding:8px 12px;margin:0 0 12px;white-space:pre-wrap;word-break:break-all;max-height:110px;overflow-y:auto;line-height:1.5}',
 		':where(.nk-btn-row){display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}',
-		':where(.nk-btn-help){font-size:12px;opacity:.75;line-height:1.65;margin:4px 0 0}'
+		':where(.nk-btn-help){font-size:12px;opacity:.75;line-height:1.65;margin:4px 0 0}',
+		':where(.td-dm-grid){display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:0 0 14px}',
+		':where(.td-dm-kv){background:rgba(128,128,128,.08);border-radius:10px;padding:10px 12px}',
+		':where(.td-dm-kv dt){font-size:11.5px;opacity:.7}',
+		':where(.td-dm-kv dd){font-size:13.5px;font-weight:500;margin:2px 0 0;overflow-wrap:anywhere}',
+		':where(.td-dm-note){font-size:12px;opacity:.75;margin:6px 0 0}'
 	].join('\n');
 	document.head.appendChild(style);
 }
@@ -65,7 +70,8 @@ return view.extend({
 		const btnRestart = E('button', { type: 'button', class: 'btn', title: '彻底停止核心与透明代理规则后重新完整启动' }, '重启服务');
 		const btnUpdateUI = E('button', { type: 'button', class: 'btn', title: '仅在线更新 Web 控制台界面（Zashboard），不影响代理服务' }, '更新面板');
 		const btnOpenUI = E('button', { type: 'button', class: 'btn success', title: '新标签页打开 Zashboard 控制面板' }, '打开面板 ↗');
-		const btnUploadCore = E('button', { type: 'button', class: 'btn', title: '上传已用 UPX 压缩好的 ARM64 Mihomo 核心文件（或 .gz 包）进行安全替换，失败自动回滚' }, '上传更新核心…');
+		const btnUpdateCore = E('button', { type: 'button', class: 'btn', title: '从 Ausar-R/mihomo-upx 在线检查并更新 UPX 压缩版 ARM64 Mihomo 核心（低内存/低闪存安全替换）' }, '更新核心');
+		const btnUploadCore = E('button', { type: 'button', class: 'btn', title: '手动上传本地 UPX 压缩后的 ARM64 Mihomo 核心文件（或 .gz 包）进行安全替换，失败自动回滚' }, '上传核心…');
 
 		function syncUI() {
 			if (busyAction) {
@@ -85,6 +91,7 @@ return view.extend({
 			btnRestart.disabled = isBusy;
 			btnUpdateUI.disabled = isBusy || !running;
 			btnOpenUI.disabled = isBusy || !running;
+			btnUpdateCore.disabled = isBusy;
 			btnUploadCore.disabled = isBusy;
 		}
 
@@ -176,89 +183,194 @@ return view.extend({
 			runAction('正在在线更新 Web 面板…', () => nikki.updateDashboard(), null);
 		});
 
+		function showCoreConfirmModal(res, sourceLabel) {
+			if (!res || !res.ok) {
+				ui.showModal('核心校验未通过', [
+					E('p', {}, (res && res.error) || '未知校验错误'),
+					E('p', { class: 'td-dm-note' }, '提示：手动上传时请先在电脑下载 MetaCubeX/mihomo 的 linux-arm64 版本并执行 upx --best --lzma 压缩后再上传。'),
+					E('div', { class: 'right' }, [
+						E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭')
+					])
+				]);
+				return;
+			}
+
+			const rows = E('dl', { class: 'td-dm-grid' }, [
+				E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '当前版本'), E('dd', {}, `${res.current_version} (${res.current_size_mb} MB)`) ]),
+				E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '待安装版本'), E('dd', {}, `${res.new_version} (${res.new_size_mb} MB)`) ]),
+				E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '来源与压缩'), E('dd', {}, (sourceLabel ? sourceLabel + ' · ' : '') + (res.is_upx ? '已 UPX 压缩' : `未压缩 (~${res.est_flash_mb} MB)`)) ]),
+				E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '闪存空间'), E('dd', {}, `当前剩余 ${res.overlay_avail_mb} MB · 上限 ${res.max_core_mb} MB`) ])
+			]);
+
+			const body = [
+				rows,
+				E('p', { style: 'font-family:var(--mono);font-size:12px;color:var(--ink-3);word-break:break-all' }, 'SHA256: ' + (res.sha256 || '—'))
+			];
+
+			if (!res.fits) {
+				body.push(E('div', { class: 'alert-message error' }, [
+					E('p', {}, res.warning || '文件体积超过闪存可替换上限，请先 UPX 压缩后再上传。'),
+					E('p', { style: 'font-family:var(--mono);font-size:12px;margin-top:6px' }, 'upx --best --lzma mihomo-linux-arm64')
+				]));
+			} else {
+				body.push(E('p', { class: 'td-dm-note' }, `替换后预计 /overlay 剩余约 ${res.est_after_mb} MB。替换过程会短暂重启 Nikki（约 3 秒），并在停止旧核心后执行新核心自检；若写入或校验失败将自动回滚至旧核心。`));
+			}
+
+			const btnCancel = E('button', {
+				type: 'button',
+				class: 'btn',
+				click: () => {
+					ui.hideModal();
+					nikki.cancelCore().catch(() => {});
+				}
+			}, '取消');
+
+			const btnConfirm = E('button', {
+				type: 'button',
+				class: 'btn primary',
+				disabled: res.fits ? null : '',
+				click: () => {
+					ui.showModal('正在替换 Mihomo 核心', [
+						E('p', { class: 'spinning' }, `正在停止服务、写入 ${res.new_version} 并验证启动，请勿刷新页面…`)
+					]);
+					busyAction = '正在替换 Mihomo 核心…';
+					syncUI();
+					nikki.applyCore().then(r => {
+						ui.hideModal();
+						if (!r || !r.ok) {
+							ui.addNotification(null, E('p', {}, '替换核心失败：' + ((r && r.error) || '未知错误')), 'error');
+						} else {
+							coreVersion = r.version || res.new_version;
+							coreVerEl.textContent = 'Mihomo 核心：' + coreVersion;
+							ui.addNotification(null, E('p', {}, `Mihomo 核心已更新至 ${coreVersion}（${r.size_mb} MB，闪存剩余 ${r.overlay_avail_mb} MB）`), 'info');
+						}
+					}).catch(err => {
+						ui.hideModal();
+						ui.addNotification(null, E('p', {}, '替换核心失败：' + (err?.message || err)), 'error');
+					}).finally(() => {
+						busyAction = null;
+						setTimeout(() => refreshLogAndStatus(), 1000);
+					});
+				}
+			}, '确认替换并重启');
+
+			body.push(E('div', { class: 'button-row' }, [ btnCancel, btnConfirm ]));
+			ui.showModal('确认替换 Mihomo 核心', body);
+		}
+
+		btnUpdateCore.addEventListener('click', () => {
+			if (busyAction) return;
+			ui.showModal('检查 Mihomo 核心更新', [
+				E('p', { class: 'spinning' }, '正在从 Ausar-R/mihomo-upx 查询最新 UPX 压缩版…')
+			]);
+			nikki.checkCoreOnline().then(info => {
+				if (!info || !info.ok) {
+					ui.showModal('检查核心更新失败', [
+						E('p', {}, (info && info.error) || '无法获取最新版本信息'),
+						E('div', { class: 'right' }, [
+							E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭')
+						])
+					]);
+					return;
+				}
+
+				const rows = E('dl', { class: 'td-dm-grid' }, [
+					E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '当前版本'), E('dd', {}, `${info.current_version} (${info.current_size_mb} MB)`) ]),
+					E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '最新 UPX 版本'), E('dd', {}, `${info.latest_version} (${info.asset_size_mb} MB)`) ]),
+					E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '更新源'), E('dd', {}, info.repo || 'Ausar-R/mihomo-upx') ]),
+					E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '闪存空间'), E('dd', {}, `剩余 ${info.overlay_avail_mb} MB · 上限 ${info.max_core_mb} MB`) ])
+				]);
+
+				const noteText = info.has_update
+					? `发现新版本 ${info.latest_version}（流式下载解压到 /tmp 内存盘校验，不占闪存、不触发内存尖峰，确认后再安全替换）。`
+					: `当前已是最新版本 ${info.current_version}，如需要仍可重新下载校验替换。`;
+
+				const startDownload = () => {
+					const statusP = E('p', { class: 'spinning' }, `正在流式下载 ${info.latest_version}（0 MB / ${info.asset_size_mb} MB）…`);
+					let pollTimer = null;
+					const stopPoll = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
+
+					const btnAbort = E('button', {
+						type: 'button',
+						class: 'btn',
+						click: () => {
+							stopPoll();
+							ui.hideModal();
+							nikki.cancelCore().catch(() => {});
+						}
+					}, '取消下载');
+
+					ui.showModal('正在下载 Mihomo 核心', [
+						statusP,
+						E('div', { class: 'right' }, [ btnAbort ])
+					]);
+
+					nikki.fetchCoreOnline(info.download_url, info.latest_version).then(r => {
+						if (!r || !r.ok) {
+							ui.showModal('启动下载失败', [
+								E('p', {}, (r && r.error) || '未知错误'),
+								E('div', { class: 'right' }, [ E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭') ])
+							]);
+							return;
+						}
+						pollTimer = setInterval(() => {
+							nikki.fetchCoreStatus().then(st => {
+								if (!st || !st.ok) return;
+								if (st.state === 'downloading') {
+									statusP.textContent = `正在从 ${info.repo} 下载 ${info.latest_version}（已写入 ${st.downloaded_mb || '0.00'} MB / 约 ${info.asset_size_mb} MB）…`;
+								} else if (st.state === 'inspecting') {
+									statusP.textContent = st.message || '下载完成，正在校验…';
+								} else if (st.state === 'ready') {
+									stopPoll();
+									showCoreConfirmModal(st.result, 'Ausar-R/mihomo-upx');
+								} else if (st.state === 'error') {
+									stopPoll();
+									ui.showModal('在线更新失败', [
+										E('p', {}, st.message || '下载或校验失败'),
+										E('div', { class: 'right' }, [ E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭') ])
+									]);
+								}
+							}).catch(() => {});
+						}, 1000);
+					}).catch(err => {
+						stopPoll();
+						ui.showModal('启动下载失败', [
+							E('p', {}, err?.message || String(err)),
+							E('div', { class: 'right' }, [ E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭') ])
+						]);
+					});
+				};
+
+				const btnClose = E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭');
+				const btnGo = E('button', {
+					type: 'button',
+					class: info.has_update ? 'btn primary' : 'btn',
+					click: startDownload
+				}, info.has_update ? `下载并校验 ${info.latest_version}` : '重新下载并校验');
+
+				ui.showModal('在线更新 Mihomo 核心', [
+					rows,
+					E('p', { class: 'td-dm-note' }, noteText),
+					E('div', { class: 'button-row' }, [ btnClose, btnGo ])
+				]);
+			}).catch(err => {
+				ui.showModal('检查核心更新失败', [
+					E('p', {}, err?.message || String(err)),
+					E('div', { class: 'right' }, [ E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭') ])
+				]);
+			});
+		});
+
 		btnUploadCore.addEventListener('click', () => {
 			if (busyAction) return;
 			ui.uploadFile('/tmp/mihomo-upload.bin')
 				.then(() => {
 					ui.showModal('校验上传的核心文件', [
-						E('p', { class: 'spinning' }, '正在解压并校验 ARM64 架构、版本号与闪存空间余量（尚未影响当前代理）…')
+						E('p', { class: 'spinning' }, '正在解压并校验 ARM64 架构、SHA256 与闪存空间余量（尚未影响当前代理）…')
 					]);
 					return nikki.inspectCore();
 				})
-				.then(res => {
-					if (!res || !res.ok) {
-						ui.showModal('核心校验未通过', [
-							E('p', {}, (res && res.error) || '未知校验错误'),
-							E('p', { class: 'td-dm-note' }, '提示：请先在电脑下载 MetaCubeX/mihomo 的 linux-arm64 版本并执行 upx --best --lzma 压缩后再上传。'),
-							E('div', { class: 'right' }, [
-								E('button', { type: 'button', class: 'btn', click: ui.hideModal }, '关闭')
-							])
-						]);
-						return;
-					}
-
-					const rows = E('dl', { class: 'td-dm-grid' }, [
-						E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '当前版本'), E('dd', {}, `${res.current_version} (${res.current_size_mb} MB)`) ]),
-						E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '待安装版本'), E('dd', {}, `${res.new_version} (${res.new_size_mb} MB)`) ]),
-						E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '压缩状态'), E('dd', {}, res.is_upx ? '已 UPX 压缩' : `未压缩（预计占闪存 ~${res.est_flash_mb} MB）`) ]),
-						E('div', { class: 'td-dm-kv' }, [ E('dt', {}, '闪存空间'), E('dd', {}, `当前剩余 ${res.overlay_avail_mb} MB · 上限 ${res.max_core_mb} MB`) ])
-					]);
-
-					const body = [
-						rows,
-						E('p', { style: 'font-family:var(--mono);font-size:12px;color:var(--ink-3);word-break:break-all' }, 'SHA256: ' + (res.sha256 || '—'))
-					];
-
-					if (!res.fits) {
-						body.push(E('div', { class: 'alert-message error' }, [
-							E('p', {}, res.warning || '文件体积超过闪存可替换上限，请先 UPX 压缩后再上传。'),
-							E('p', { style: 'font-family:var(--mono);font-size:12px;margin-top:6px' }, 'upx --best --lzma mihomo-linux-arm64')
-						]));
-					} else {
-						body.push(E('p', { class: 'td-dm-note' }, `替换后预计 /overlay 剩余约 ${res.est_after_mb} MB。替换过程会短暂重启 Nikki（约 3 秒），若写入或启动校验失败将自动回滚至旧核心。`));
-					}
-
-					const btnCancel = E('button', {
-						type: 'button',
-						class: 'btn',
-						click: () => {
-							ui.hideModal();
-							nikki.cancelCore().catch(() => {});
-						}
-					}, '取消');
-
-					const btnConfirm = E('button', {
-						type: 'button',
-						class: 'btn primary',
-						disabled: res.fits ? null : '',
-						click: () => {
-							ui.showModal('正在替换 Mihomo 核心', [
-								E('p', { class: 'spinning' }, `正在停止服务、写入 ${res.new_version} 并验证启动，请勿刷新页面…`)
-							]);
-							busyAction = '正在替换 Mihomo 核心…';
-							syncUI();
-							nikki.applyCore().then(r => {
-								ui.hideModal();
-								if (!r || !r.ok) {
-									ui.addNotification(null, E('p', {}, '替换核心失败：' + ((r && r.error) || '未知错误')), 'error');
-								} else {
-									coreVersion = r.version || res.new_version;
-									coreVerEl.textContent = 'Mihomo 核心：' + coreVersion;
-									ui.addNotification(null, E('p', {}, `Mihomo 核心已更新至 ${coreVersion}（${r.size_mb} MB，闪存剩余 ${r.overlay_avail_mb} MB）`), 'info');
-								}
-							}).catch(err => {
-								ui.hideModal();
-								ui.addNotification(null, E('p', {}, '替换核心失败：' + (err?.message || err)), 'error');
-							}).finally(() => {
-								busyAction = null;
-								setTimeout(() => refreshLogAndStatus(), 1000);
-							});
-						}
-					}, '确认替换并重启');
-
-					body.push(E('div', { class: 'button-row' }, [ btnCancel, btnConfirm ]));
-					ui.showModal('确认替换 Mihomo 核心', body);
-				})
+				.then(res => showCoreConfirmModal(res, '手动上传'))
 				.catch(err => {
 					if (err && /cancel|abort/i.test(String(err.message || err))) return;
 					ui.hideModal();
@@ -285,16 +397,18 @@ return view.extend({
 				btnRestart,
 				btnUpdateUI,
 				btnOpenUI,
+				btnUpdateCore,
 				btnUploadCore
 			]),
 			E('p', { class: 'nk-btn-help' }, [
 				E('b', {}, '按钮区别：'),
-				'「重载服务」重新合并配置并刷新劫持规则（配置未变时不强杀核心进程）；',
-				'「重启服务」彻底停止核心与代理规则后重新完整启动；',
-				'「更新面板」仅在线更新浏览器打开的 Web 控制面板（Zashboard）；',
-				'「上传更新核心」用于在电脑上 ',
-				E('code', {}, 'upx --best --lzma'),
-				' 压缩 arm64 核心（或直接上传 UPX 后的 .gz）后安全替换，失败自动回滚。'
+				'「重载服务」重新合并配置并刷新劫持规则；',
+				'「重启服务」彻底停止后重新完整启动；',
+				'「更新面板」仅在线更新 Zashboard 界面；',
+				'「更新核心」从 ',
+				E('code', {}, 'Ausar-R/mihomo-upx'),
+				' 在线拉取 UPX 压缩版 ARM64 核心到内存校验后安全替换；',
+				'「上传核心」支持本地手动上传二进制或 .gz 替换（均带失败自动回滚）。'
 			])
 		]);
 

@@ -95,6 +95,24 @@ const methods = {
 			return run_json('/usr/libexec/nikki-core-install info');
 		}
 	},
+	check_core_online: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install check_online');
+		}
+	},
+	fetch_core_online: {
+		args: { url: 'url', tag: 'tag' },
+		call: function(req) {
+			const url = req.args?.url ? shellquote(req.args.url) : "''";
+			const tag = req.args?.tag ? shellquote(req.args.tag) : "''";
+			return run_json(`/usr/libexec/nikki-core-install fetch_online ${url} ${tag}`);
+		}
+	},
+	fetch_core_status: {
+		call: function() {
+			return run_json('/usr/libexec/nikki-core-install fetch_status');
+		}
+	},
 	inspect_core: {
 		call: function() {
 			return run_json('/usr/libexec/nikki-core-install inspect');
