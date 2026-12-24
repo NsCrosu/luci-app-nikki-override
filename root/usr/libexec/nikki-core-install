@@ -9,7 +9,34 @@ UPLOAD_PATH="/tmp/mihomo-upload.bin"
 STAGE_PATH="/tmp/mihomo-stage.bin"
 BACKUP_PATH="/tmp/mihomo-old.bak"
 APP_LOG="/var/log/nikki/app.log"
+VER_CACHE="/var/run/nikki-core-ver"
 SAFETY_KB=1024
+
+get_current_version() {
+	local target="$1" ver=""
+	if [ -f "$VER_CACHE" ] && [ ! "$target" -nt "$VER_CACHE" ]; then
+		ver=$(tr -d '\r\n' < "$VER_CACHE" 2>/dev/null)
+		[ -n "$ver" ] && { echo "$ver"; return; }
+	fi
+	local api_listen api_secret port
+	api_listen=$(uci -q get nikki.mixin.api_listen)
+	api_secret=$(uci -q get nikki.mixin.api_secret)
+	port="${api_listen##*:}"
+	[ -n "$port" ] || port="9090"
+	if pidof mihomo >/dev/null 2>&1; then
+		if [ -n "$api_secret" ]; then
+			ver=$(curl -s --max-time 2 -H "Authorization: Bearer $api_secret" "http://127.0.0.1:${port}/version" 2>/dev/null | jsonfilter -e '$.version' 2>/dev/null)
+		else
+			ver=$(curl -s --max-time 2 "http://127.0.0.1:${port}/version" 2>/dev/null | jsonfilter -e '$.version' 2>/dev/null)
+		fi
+	fi
+	if [ -z "$ver" ] && command -v opkg >/dev/null 2>&1; then
+		ver=$(opkg list-installed 'mihomo*' 2>/dev/null | head -n 1 | cut -d ' ' -f 3)
+		[ -n "$ver" ] && case "$ver" in v*) ;; *) ver="v$ver" ;; esac
+	fi
+	[ -n "$ver" ] && printf '%s\n' "$ver" > "$VER_CACHE" 2>/dev/null || true
+	echo "${ver:-unknown}"
+}
 
 get_target_bin() {
 	local t
@@ -67,7 +94,7 @@ do_info() {
 	local target cur_bytes cur_ver avail_kb usable_kb
 	target=$(get_target_bin)
 	cur_bytes=$(get_file_bytes "$target")
-	cur_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
+	cur_ver=$(get_current_version "$target")
 	avail_kb=$(get_overlay_avail_kb)
 	[ -z "$avail_kb" ] && avail_kb=0
 	usable_kb=$((avail_kb + cur_bytes / 1024 - SAFETY_KB))
@@ -181,7 +208,7 @@ do_inspect() {
 	[ "$after_kb" -lt 0 ] && after_kb=0
 
 	local cur_ver sha256
-	cur_ver=$("$target" -v 2>&1 | grep -m1 'Mihomo' | awk '{print $3}')
+	cur_ver=$(get_current_version "$target")
 	sha256=$(sha256sum "$STAGE_PATH" 2>/dev/null | awk '{print $1}')
 
 	json_init
@@ -285,6 +312,7 @@ do_apply() {
 		rollback "新核心写入后自检失败"
 		return 0
 	fi
+	printf '%s\n' "$installed_ver" > "$VER_CACHE" 2>/dev/null || true
 
 	rm -f "$STAGE_PATH" "$UPLOAD_PATH" "$BACKUP_PATH"
 	sync

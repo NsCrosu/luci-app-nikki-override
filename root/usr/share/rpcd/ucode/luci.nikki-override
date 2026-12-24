@@ -2,7 +2,10 @@
 
 'use strict';
 
-import { popen } from 'fs';
+import { popen, readfile, stat, writefile } from 'fs';
+import { load_profile, shellquote } from '/etc/nikki/ucode/include.uc';
+
+const VER_CACHE = '/var/run/nikki-core-ver';
 
 function run_json(cmd) {
 	const p = popen(cmd);
@@ -14,6 +17,56 @@ function run_json(cmd) {
 	} catch (e) {
 		return { ok: false, error: trim(raw) || '返回格式无效' };
 	}
+}
+
+function get_core_version() {
+	const bin_st = stat('/usr/libexec/mihomo') || stat('/usr/bin/mihomo');
+	const cache_st = stat(VER_CACHE);
+	if (cache_st && (!bin_st || cache_st.mtime >= bin_st.mtime)) {
+		const cached = trim(readfile(VER_CACHE) || '');
+		if (cached) return cached;
+	}
+
+	let ver = '';
+	try {
+		const profile = load_profile();
+		const api_listen = profile['external-controller'];
+		const api_tls_listen = profile['external-controller-tls'];
+		const api_secret = profile['secret'] || '';
+		if (api_listen || api_tls_listen) {
+			const proto = api_tls_listen ? 'https' : 'http';
+			const raw_listen = api_tls_listen ?? api_listen;
+			const parts = split(raw_listen, ':');
+			const pnum = parts[length(parts) - 1];
+			if (pnum) {
+				const url = `${proto}://127.0.0.1:${pnum}/version`;
+				const auth = api_secret ? `--oauth2-bearer ${shellquote(api_secret)}` : '';
+				const p = popen(`curl -s --max-time 2 --insecure ${auth} ${shellquote(url)} 2>/dev/null`);
+				if (p) {
+					const raw = p.read('all');
+					p.close();
+					try {
+						const obj = json(raw);
+						if (obj && obj.version) ver = trim(obj.version);
+					} catch (e) {}
+				}
+			}
+		}
+	} catch (e) {}
+
+	if (!ver && system('command -v opkg') == 0) {
+		const p = popen("opkg list-installed 'mihomo*' | head -n 1 | cut -d ' ' -f 3");
+		if (p) {
+			const v = trim(p.read('all'));
+			p.close();
+			if (v) ver = (substr(v, 0, 1) == 'v') ? v : ('v' + v);
+		}
+	}
+
+	if (ver) {
+		writefile(VER_CACHE, ver + '\n');
+	}
+	return ver;
 }
 
 const methods = {
@@ -34,21 +87,7 @@ const methods = {
 					process.close();
 				}
 			}
-			let core = '';
-			process = popen('/usr/bin/mihomo -v 2>&1 | grep -m1 Mihomo | awk \'{print $3}\'');
-			if (process) {
-				core = trim(process.read('all'));
-				process.close();
-			}
-			if (!core && system('command -v opkg') == 0) {
-				process = popen("opkg list-installed 'mihomo*' | head -n 1 | cut -d ' ' -f 3");
-				if (process) {
-					let v = trim(process.read('all'));
-					process.close();
-					if (v) core = (substr(v, 0, 1) == 'v') ? v : ('v' + v);
-				}
-			}
-			return { app: app, core: core };
+			return { app: app, core: get_core_version() };
 		}
 	},
 	core_info: {
